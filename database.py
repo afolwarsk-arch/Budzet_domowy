@@ -317,6 +317,14 @@ def init_db():
         cur.execute("ALTER TABLE api_usage ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id)")
         # gospodarstwo bez członków czeka 30 dni na skasowanie — data startu karencji
         cur.execute("ALTER TABLE households ADD COLUMN IF NOT EXISTS usuwane_od TIMESTAMP")
+        # Spis pamięta, CZYM domknął saldo. Bez tego usunięcie wydatku/wpływu
+        # „Korekta salda" po cichu cofało korektę, a panel spisów dalej
+        # twierdził „Skorygowano". Bez klucza obcego celowo: po usunięciu
+        # korekty id ma zostać, żeby było widać, że jej już nie ma.
+        # Stare spisy mają tu NULL — nie wiadomo, czym je domknięto.
+        cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS tryb TEXT")
+        cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS wydatek_id INTEGER")
+        cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS wplyw_id INTEGER")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS okazja TEXT")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS kontekst_kategoria TEXT")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS kontekst_podkategoria TEXT")
@@ -1928,6 +1936,18 @@ def _saldo_konta_na_date(cur, konto_id: int, data: str) -> float:
     return round(sp + wp - wy - p_out + p_in, 2)
 
 
+def get_saldo_na_date(konto_id: int, household_id: int, data: str) -> float | None:
+    """Saldo z zapisów na koniec dnia `data` — dokładnie to, z czym porówna
+    stan rzeczywisty spis konta. Podgląd w oknie spisu MUSI liczyć od tego
+    samego, inaczej pokazuje inną różnicę, niż potem zostanie zapisana."""
+    with get_db() as cur:
+        cur.execute("SELECT id FROM konta WHERE id=%s AND household_id=%s",
+                    (konto_id, household_id))
+        if not cur.fetchone():
+            return None
+        return _saldo_konta_na_date(cur, konto_id, data)
+
+
 # --- wplywy ---
 
 def get_wplywy(household_id: int, month: str | None = None, konto_id: int | None = None) -> list[dict]:
@@ -2022,28 +2042,33 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
         cur.execute(f"""
             SELECT 'wydatek' AS typ, wy.id, wy.data,
                    ROUND(CAST(-wy.suma AS numeric), 2) AS kwota,
-                   COALESCE(wy.sklep, wy.notatki, 'Wydatek') AS opis, wy.osoba
+                   COALESCE(wy.sklep, wy.notatki, 'Wydatek') AS opis, wy.osoba,
+                   wy.created_at
             FROM wydatki wy {where_w}
             UNION ALL
             SELECT 'wplyw' AS typ, wp.id, wp.data,
                    ROUND(CAST(wp.kwota AS numeric), 2) AS kwota,
-                   COALESCE(wp.opis, wp.kategoria) AS opis, wp.osoba
+                   COALESCE(wp.opis, wp.kategoria) AS opis, wp.osoba,
+                   wp.created_at
             FROM wplywy wp {where_wp}
             UNION ALL
             SELECT 'przelew' AS typ, pz.id, pz.data,
                    ROUND(CAST(-pz.kwota AS numeric), 2) AS kwota,
                    'Przelew → ' || COALESCE((SELECT nazwa FROM konta WHERE id = pz.konto_na_id), 'konto usunięte')
                        || COALESCE(' — ' || pz.opis, '') AS opis,
-                   NULL AS osoba
+                   NULL AS osoba, pz.created_at
             FROM przelewy pz {where_pz}
             UNION ALL
             SELECT 'przelew' AS typ, pn.id, pn.data,
                    ROUND(CAST(pn.kwota AS numeric), 2) AS kwota,
                    'Przelew ← ' || COALESCE((SELECT nazwa FROM konta WHERE id = pn.konto_z_id), 'konto usunięte')
                        || COALESCE(' — ' || pn.opis, '') AS opis,
-                   NULL AS osoba
+                   NULL AS osoba, pn.created_at
             FROM przelewy pn {where_pn}
-            ORDER BY data DESC, opis
+            -- W obrębie dnia wg chwili wpisania, nie alfabetycznie: przy
+            -- sortowaniu po opisie saldo przed/po skakało w ciągu dnia
+            -- (np. −962 zł, bo pensja wypadła za rachunkami).
+            ORDER BY data DESC, created_at DESC NULLS LAST, typ, id DESC
         """, p_w + p_wp + p_pz + p_pn)
         wiersze = [dict(r) for r in cur.fetchall()]
 
@@ -2085,9 +2110,16 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
 
 def get_inwentaryzacje(konto_id: int, household_id: int) -> list[dict]:
     with get_db() as cur:
+        # korekta_usunieta: spis domknął saldo wydatkiem/wpływem, którego już
+        # nie ma — saldo konta znów jest rozjechane o tę różnicę.
         cur.execute("""
-            SELECT i.* FROM inwentaryzacje i
+            SELECT i.*,
+                   ((i.wydatek_id IS NOT NULL AND wy.id IS NULL)
+                    OR (i.wplyw_id IS NOT NULL AND wp.id IS NULL)) AS korekta_usunieta
+            FROM inwentaryzacje i
             JOIN konta k ON k.id = i.konto_id
+            LEFT JOIN wydatki wy ON wy.id = i.wydatek_id
+            LEFT JOIN wplywy wp ON wp.id = i.wplyw_id
             WHERE i.konto_id = %s AND k.household_id = %s
             ORDER BY i.data DESC, i.created_at DESC
         """, (konto_id, household_id))
@@ -3111,6 +3143,8 @@ def create_inwentaryzacja(konto_id: int, household_id: int, data: str,
         if not roznica:
             return wynik
 
+        cur.execute("UPDATE inwentaryzacje SET tryb=%s WHERE id=%s", (tryb, wynik["id"]))
+
         opis = f"Korekta po spisie stanu konta {konto['nazwa']}"
         if notatki:
             opis += f" — {notatki}"
@@ -3141,6 +3175,8 @@ def create_inwentaryzacja(konto_id: int, household_id: int, data: str,
                  KATEGORIA_KOREKTY, KATEGORIA_KOREKTY),
             )
             wynik["wydatek_id"] = wydatek_id
+            cur.execute("UPDATE inwentaryzacje SET wydatek_id=%s WHERE id=%s",
+                        (wydatek_id, wynik["id"]))
         else:
             cur.execute(
                 "INSERT INTO wplywy (household_id, data, kwota, osoba, kategoria, opis, konto_id) "
@@ -3148,6 +3184,8 @@ def create_inwentaryzacja(konto_id: int, household_id: int, data: str,
                 (household_id, data, roznica, osoba, KATEGORIA_KOREKTY, opis, konto_id),
             )
             wynik["wplyw_id"] = cur.fetchone()["id"]
+            cur.execute("UPDATE inwentaryzacje SET wplyw_id=%s WHERE id=%s",
+                        (wynik["wplyw_id"], wynik["id"]))
         return wynik
 
 

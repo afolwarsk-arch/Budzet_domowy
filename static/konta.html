@@ -287,7 +287,7 @@
   <div class="modal-box">
     <h3 id="m-inwent-title">Inwentaryzacja</h3>
     <p style="font-size:13px;color: var(--muted);margin:-8px 0 18px">Wpisz rzeczywiste saldo — system wyliczy różnicę.</p>
-    <div class="fg"><label>Data</label><input type="date" id="i-data"></div>
+    <div class="fg"><label>Data</label><input type="date" id="i-data" onchange="pobierzSaldoNaDate()"></div>
     <div class="fg"><label>Rzeczywiste saldo</label><input type="number" id="i-saldo" step="0.01" placeholder="0.00" oninput="odswiezRoznice()"></div>
     <!-- Różnica liczona na bieżąco, ZANIM zapadnie decyzja o jej losie: wybór
          między cichą korektą a wydatkiem zależy od tego, o jakiej kwocie mowa.
@@ -295,6 +295,7 @@
     <div class="fg" id="i-roznica-wrap" style="display:none">
       <label>Różnica</label>
       <div id="i-roznica" style="font-size:20px;font-weight:700"></div>
+      <div id="i-wyliczone" style="font-size:12px;color:var(--muted);margin-top:2px"></div>
     </div>
     <div class="fg" id="i-tryb-wrap" style="display:none">
       <label>Co zrobić z różnicą</label>
@@ -936,26 +937,55 @@ document.getElementById('hist-month').addEventListener('change', () => { if (act
 function openModalInwent(kontoId, nazwa) {
   activeKontoId = kontoId;
   document.getElementById('m-inwent-title').textContent = `Inwentaryzacja — ${nazwa}`;
-  document.getElementById('i-data').value = new Date().toISOString().slice(0,10);
+  // Data LOKALNA: toISOString() daje datę w UTC, więc między północą a 1–2 w nocy
+  // podstawiał się wczorajszy dzień i dzisiejsze wydatki wypadały z wyliczenia.
+  const teraz = new Date();
+  document.getElementById('i-data').value =
+    `${teraz.getFullYear()}-${String(teraz.getMonth()+1).padStart(2,'0')}-${String(teraz.getDate()).padStart(2,'0')}`;
   document.getElementById('i-saldo').value = '';
   document.getElementById('i-notatki').value = '';
   document.querySelector('input[name="i-tryb"][value="saldo"]').checked = true;
-  odswiezRoznice();
+  pobierzSaldoNaDate();
   openModal('m-inwent');
 }
 
-// Różnicę liczymy w przeglądarce z salda, które konto już pokazuje — serwer
-// policzy ją i tak od nowa przy zapisie, więc ta wartość służy WYŁĄCZNIE do
-// pokazania, o czym właśnie decydujesz. Bez tego wybór między cichą korektą
-// a wpisem w statystykach byłby robiony w ciemno.
+// Saldo z zapisów NA DZIEŃ SPISU, z serwera — tym samym wzorem, którym serwer
+// policzy różnicę przy zapisie. Wcześniej podgląd czytał nieistniejące pole
+// (`k.saldo`), pokazywał NaN i zawsze „Zapisz jako wpływ", a do tego liczyłby
+// od salda z całej historii, nie z dnia spisu.
+let saldoNaDate = null;
+let saldoNaDateZapytanie = 0;
+async function pobierzSaldoNaDate() {
+  const data = document.getElementById('i-data').value;
+  const nr = ++saldoNaDateZapytanie;
+  saldoNaDate = null;
+  odswiezRoznice();
+  if (!data || !activeKontoId) return;
+  try {
+    const r = await authFetch(`/api/konta/${activeKontoId}/saldo?data=${encodeURIComponent(data)}`);
+    if (!r.ok) return;
+    const j = await r.json();
+    // Odpowiedź do starszej daty nie może nadpisać nowszej.
+    if (nr !== saldoNaDateZapytanie) return;
+    saldoNaDate = parseFloat(j.saldo);
+  } catch (e) { /* podgląd zniknie, zapis i tak policzy różnicę na serwerze */ }
+  odswiezRoznice();
+}
+
+// Ta wartość służy WYŁĄCZNIE do pokazania, o czym właśnie decydujesz — serwer
+// i tak liczy różnicę od nowa przy zapisie. Bez tego wybór między cichą
+// korektą a wpisem w statystykach byłby robiony w ciemno.
 function odswiezRoznice() {
   const saldo = parseFloat(document.getElementById('i-saldo').value);
-  const k = konta.find(x => x.id === activeKontoId);
   const wrapR = document.getElementById('i-roznica-wrap');
   const wrapT = document.getElementById('i-tryb-wrap');
-  if (isNaN(saldo) || !k) { wrapR.style.display = 'none'; wrapT.style.display = 'none'; return; }
-  const roznica = Math.round((saldo - parseFloat(k.saldo)) * 100) / 100;
+  if (isNaN(saldo) || saldoNaDate === null || isNaN(saldoNaDate)) {
+    wrapR.style.display = 'none'; wrapT.style.display = 'none'; return;
+  }
+  const roznica = Math.round((saldo - saldoNaDate) * 100) / 100;
   wrapR.style.display = '';
+  document.getElementById('i-wyliczone').textContent =
+    `Wyliczone z zapisów na ten dzień: ${fmt(saldoNaDate)}`;
   const el = document.getElementById('i-roznica');
   el.textContent = (roznica > 0 ? '+' : '') + fmt(roznica);
   el.style.color = roznica === 0 ? 'var(--good)' : (roznica < 0 ? 'var(--danger)' : 'var(--good)');
@@ -1019,6 +1049,7 @@ async function showPanelInwent(kontoId) {
         <div>Rzeczywiste: <strong>${fmt(i.saldo_rzeczywiste)}</strong></div>
         <div style="color: var(--muted);font-size:12px">Wyliczone: ${fmt(i.saldo_obliczone)}</div>
         <div class="inv-diff ${cls}">${diff === 0 ? 'Zgadzało się' : `Skorygowano: ${diffStr}`}</div>
+        ${i.korekta_usunieta ? `<div style="font-size:12px;color:var(--danger);margin-top:2px" title="Wpis „Korekta salda" z tego spisu został usunięty, więc saldo konta nie jest już domknięte o tę różnicę">Korekta usunięta — saldo nieskorygowane</div>` : ''}
       </div>
     </div>`;
   }).join('');

@@ -1701,6 +1701,20 @@ def api_historia_konta(konto_id: int, month: str | None = None,
     return database.get_historia_konta(konto_id, current_user["household_id"], month=month)
 
 
+@app.get("/api/konta/{konto_id}/saldo")
+def api_saldo_konta_na_date(konto_id: int, data: str,
+                            current_user: dict = Depends(get_current_user)):
+    from datetime import date as _date
+    try:
+        _date.fromisoformat(data)
+    except ValueError:
+        raise HTTPException(400, "Data w formacie RRRR-MM-DD")
+    saldo = database.get_saldo_na_date(konto_id, current_user["household_id"], data)
+    if saldo is None:
+        raise HTTPException(404, "Konto nie znalezione")
+    return {"data": data, "saldo": saldo}
+
+
 @app.get("/api/konta/{konto_id}/inwentaryzacje")
 def api_get_inwentaryzacje(konto_id: int, current_user: dict = Depends(get_current_user)):
     return database.get_inwentaryzacje(konto_id, current_user["household_id"])
