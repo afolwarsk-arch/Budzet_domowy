@@ -59,6 +59,30 @@ except Exception as _e:
 
 app = FastAPI(title="Budżet domowy")
 
+
+# Spis stanu konta jest punktem odniesienia, a jego korekta zależy od
+# wszystkich wpisów sprzed spisu. Zapisów wydatków, wpływów i przelewów jest
+# w apce kilkanaście dróg (formularz, asystent, import, cykliczne...), więc
+# zamiast pilnować każdej z osobna przeliczamy korekty po KAŻDYM udanym
+# zapisie. Bez spisów w gospodarstwie to jedno zapytanie.
+_BEZ_PRZELICZANIA_KOREKT = ("/api/health", "/api/eat", "/api/task")
+
+
+@app.middleware("http")
+async def _przelicz_korekty_po_zapisie(request: Request, call_next):
+    odpowiedz = await call_next(request)
+    if (request.method in ("POST", "PUT", "PATCH", "DELETE")
+            and request.url.path.startswith("/api/")
+            and not request.url.path.startswith(_BEZ_PRZELICZANIA_KOREKT)
+            and odpowiedz.status_code < 400):
+        hid = getattr(request.state, "household_id", None)
+        if hid:
+            try:
+                await run_in_threadpool(database.przelicz_korekty, hid)
+            except Exception as e:  # zapis już się udał — nie psujemy odpowiedzi
+                print(f"[korekty] przeliczenie nie powiodło się: {e!r}")
+    return odpowiedz
+
 # Sekcja wiem.eat mieszka we własnym routerze — nowe dziedziny NIE dokładają
 # się już do tego pliku.
 if _EAT_OK:
@@ -1718,6 +1742,14 @@ def api_saldo_konta_na_date(konto_id: int, data: str,
 @app.get("/api/konta/{konto_id}/inwentaryzacje")
 def api_get_inwentaryzacje(konto_id: int, current_user: dict = Depends(get_current_user)):
     return database.get_inwentaryzacje(konto_id, current_user["household_id"])
+
+
+@app.delete("/api/konta/{konto_id}/inwentaryzacje/{spis_id}")
+def api_delete_inwentaryzacja(konto_id: int, spis_id: int,
+                              current_user: dict = Depends(get_current_user)):
+    if not database.delete_inwentaryzacja(spis_id, konto_id, current_user["household_id"]):
+        raise HTTPException(404, "Spis nie znaleziony")
+    return {"ok": True}
 
 
 class InwentaryzacjaIn(BaseModel):

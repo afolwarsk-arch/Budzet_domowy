@@ -3,6 +3,7 @@ import os
 import re
 import threading
 from contextlib import contextmanager
+from decimal import Decimal
 
 import psycopg2
 import psycopg2.extras
@@ -325,6 +326,12 @@ def init_db():
         cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS tryb TEXT")
         cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS wydatek_id INTEGER")
         cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS wplyw_id INTEGER")
+        # Bieżąca korekta spisu — PRZELICZANA po każdej zmianie na koncie
+        # (patrz _przelicz_korekty). `roznica` zostaje jako zapis tego, co
+        # wyszło w chwili spisu. W trybie 'saldo' to ona domyka saldo (jako
+        # składnik wzoru), w trybie 'transakcja' jest lustrem kwoty wpisu.
+        cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS korekta NUMERIC(12,2) NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE inwentaryzacje ADD COLUMN IF NOT EXISTS osoba TEXT")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS okazja TEXT")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS kontekst_kategoria TEXT")
         cur.execute("ALTER TABLE wydatki ADD COLUMN IF NOT EXISTS kontekst_podkategoria TEXT")
@@ -1859,20 +1866,33 @@ def save_analiza_state(household_id: int, groups_json: str, pool_json: str) -> N
 
 # --- konta ---
 
+def _sql_saldo_konta(k: str) -> str:
+    """Wyrażenie SQL z bieżącym saldem konta o aliasie `k`. JEDNO źródło wzoru
+    dla kont i celów — wcześniej każde miejsce miało własną kopię.
+
+    wydatki.suma to REAL (float4): suma w float4 gubi grosze przy setkach
+    wierszy, więc każdą kwotę zaokrąglamy do groszy w numeric PRZED
+    sumowaniem — jak w historii konta. Ciche korekty spisów (tryb 'saldo')
+    są składnikiem salda, ale nie są ani wydatkiem, ani wpływem, więc nie
+    widać ich w statystykach."""
+    return f"""ROUND(CAST(
+        COALESCE({k}.saldo_poczatkowe, 0)
+        + COALESCE((SELECT SUM(w.kwota) FROM wplywy w WHERE w.konto_id = {k}.id), 0)
+        - COALESCE((SELECT SUM(ROUND(wy.suma::numeric, 2)) FROM wydatki wy WHERE wy.konto_id = {k}.id), 0)
+        - COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_z_id = {k}.id), 0)
+        + COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_na_id = {k}.id), 0)
+        + COALESCE((SELECT SUM(i.korekta) FROM inwentaryzacje i
+                    WHERE i.konto_id = {k}.id AND i.tryb = 'saldo'), 0)
+    AS numeric), 2)"""
+
+
 def get_konta(household_id: int) -> list[dict]:
+    # Korekty spisów muszą być aktualne, zanim pokażemy saldo — to łapie też
+    # zmiany z dróg, które nie przechodzą przez zwykłe zapisy (np. cykliczne).
+    przelicz_korekty(household_id)
     with get_db() as cur:
-        cur.execute("""
-            SELECT k.*,
-                ROUND(CAST(
-                    k.saldo_poczatkowe
-                    + COALESCE((SELECT SUM(w.kwota) FROM wplywy w WHERE w.konto_id = k.id), 0)
-                    -- wydatki.suma to REAL (float4): suma w float4 gubi grosze
-                    -- przy setkach wierszy, więc każdą kwotę zaokrąglamy do
-                    -- groszy w numeric PRZED sumowaniem — jak w historii konta.
-                    - COALESCE((SELECT SUM(ROUND(wy.suma::numeric, 2)) FROM wydatki wy WHERE wy.konto_id = k.id), 0)
-                    - COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_z_id = k.id), 0)
-                    + COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_na_id = k.id), 0)
-                AS numeric), 2) AS saldo_biezace
+        cur.execute(f"""
+            SELECT k.*, {_sql_saldo_konta('k')} AS saldo_biezace
             FROM konta k
             WHERE k.household_id = %s AND k.aktywne = TRUE
             ORDER BY k.created_at
@@ -1937,7 +1957,11 @@ def _saldo_konta_na_date(cur, konto_id: int, data: str) -> float:
     p_out = float(cur.fetchone()["s"])
     cur.execute("SELECT COALESCE(SUM(kwota), 0) AS s FROM przelewy WHERE konto_na_id=%s AND data <= %s", (konto_id, data))
     p_in = float(cur.fetchone()["s"])
-    return round(sp + wp - wy - p_out + p_in, 2)
+    # ciche korekty spisów — składnik salda, patrz _sql_saldo_konta
+    cur.execute("SELECT COALESCE(SUM(korekta), 0) AS s FROM inwentaryzacje "
+                "WHERE konto_id=%s AND tryb='saldo' AND data <= %s", (konto_id, data))
+    kor = float(cur.fetchone()["s"])
+    return round(sp + wp - wy - p_out + p_in + kor, 2)
 
 
 def get_saldo_na_date(konto_id: int, household_id: int, data: str) -> float | None:
@@ -2042,38 +2066,56 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
     where_wp = "WHERE " + " AND ".join(conds_wp)
     where_pz = "WHERE " + " AND ".join(conds_pz)
     where_pn = "WHERE " + " AND ".join(conds_pn)
+    conds_i = ["i.konto_id = %s", "k.household_id = %s", "i.tryb = 'saldo'", "i.korekta <> 0"]
+    p_i: list = [konto_id, household_id]
+    if month:
+        conds_i.append("TO_CHAR(i.data,'YYYY-MM') = %s"); p_i.append(month)
+    where_i = "WHERE " + " AND ".join(conds_i)
     with get_db() as cur:
+        # `koniec_dnia` = 1 dla korekt spisów: spis opisuje stan NA KONIEC swojego
+        # dnia, więc jego korekta zamyka dzień niezależnie od tego, kiedy ją
+        # przeliczono — inaczej saldo przed/po w dniu spisu skakałoby.
         cur.execute(f"""
             SELECT 'wydatek' AS typ, wy.id, wy.data,
                    ROUND(CAST(-wy.suma AS numeric), 2) AS kwota,
                    COALESCE(wy.sklep, wy.notatki, 'Wydatek') AS opis, wy.osoba,
-                   wy.created_at
+                   wy.created_at,
+                   CASE WHEN EXISTS (SELECT 1 FROM inwentaryzacje ii WHERE ii.wydatek_id = wy.id)
+                        THEN 1 ELSE 0 END AS koniec_dnia
             FROM wydatki wy {where_w}
             UNION ALL
             SELECT 'wplyw' AS typ, wp.id, wp.data,
                    ROUND(CAST(wp.kwota AS numeric), 2) AS kwota,
                    COALESCE(wp.opis, wp.kategoria) AS opis, wp.osoba,
-                   wp.created_at
+                   wp.created_at,
+                   CASE WHEN EXISTS (SELECT 1 FROM inwentaryzacje ii WHERE ii.wplyw_id = wp.id)
+                        THEN 1 ELSE 0 END AS koniec_dnia
             FROM wplywy wp {where_wp}
             UNION ALL
             SELECT 'przelew' AS typ, pz.id, pz.data,
                    ROUND(CAST(-pz.kwota AS numeric), 2) AS kwota,
                    'Przelew → ' || COALESCE((SELECT nazwa FROM konta WHERE id = pz.konto_na_id), 'konto usunięte')
                        || COALESCE(' — ' || pz.opis, '') AS opis,
-                   NULL AS osoba, pz.created_at
+                   NULL AS osoba, pz.created_at, 0 AS koniec_dnia
             FROM przelewy pz {where_pz}
             UNION ALL
             SELECT 'przelew' AS typ, pn.id, pn.data,
                    ROUND(CAST(pn.kwota AS numeric), 2) AS kwota,
                    'Przelew ← ' || COALESCE((SELECT nazwa FROM konta WHERE id = pn.konto_z_id), 'konto usunięte')
                        || COALESCE(' — ' || pn.opis, '') AS opis,
-                   NULL AS osoba, pn.created_at
+                   NULL AS osoba, pn.created_at, 0 AS koniec_dnia
             FROM przelewy pn {where_pn}
+            UNION ALL
+            SELECT 'korekta' AS typ, i.id, i.data,
+                   ROUND(CAST(i.korekta AS numeric), 2) AS kwota,
+                   'Korekta po spisie stanu konta (poza statystykami)' AS opis,
+                   i.osoba, i.created_at, 1 AS koniec_dnia
+            FROM inwentaryzacje i JOIN konta k ON k.id = i.konto_id {where_i}
             -- W obrębie dnia wg chwili wpisania, nie alfabetycznie: przy
             -- sortowaniu po opisie saldo przed/po skakało w ciągu dnia
             -- (np. −962 zł, bo pensja wypadła za rachunkami).
-            ORDER BY data DESC, created_at DESC NULLS LAST, typ, id DESC
-        """, p_w + p_wp + p_pz + p_pn)
+            ORDER BY data DESC, koniec_dnia DESC, created_at DESC NULLS LAST, typ, id DESC
+        """, p_w + p_wp + p_pz + p_pn + p_i)
         wiersze = [dict(r) for r in cur.fetchall()]
 
         # SALDO PO KAŻDEJ OPERACJI — tak samo jak robi to wyciąg bankowy.
@@ -2100,6 +2142,9 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
             cur.execute("SELECT COALESCE(SUM(kwota), 0) AS s FROM przelewy "
                         "WHERE konto_na_id=%s AND data < %s", (konto_id, najstarsza))
             saldo += float(cur.fetchone()["s"])
+            cur.execute("SELECT COALESCE(SUM(korekta), 0) AS s FROM inwentaryzacje "
+                        "WHERE konto_id=%s AND tryb='saldo' AND data < %s", (konto_id, najstarsza))
+            saldo += float(cur.fetchone()["s"])
 
             # Idziemy od najstarszej do najnowszej, bo saldo narasta w czasie,
             # a lista jest ułożona odwrotnie — stąd `reversed`.
@@ -2114,16 +2159,9 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
 
 def get_inwentaryzacje(konto_id: int, household_id: int) -> list[dict]:
     with get_db() as cur:
-        # korekta_usunieta: spis domknął saldo wydatkiem/wpływem, którego już
-        # nie ma — saldo konta znów jest rozjechane o tę różnicę.
         cur.execute("""
-            SELECT i.*,
-                   ((i.wydatek_id IS NOT NULL AND wy.id IS NULL)
-                    OR (i.wplyw_id IS NOT NULL AND wp.id IS NULL)) AS korekta_usunieta
-            FROM inwentaryzacje i
+            SELECT i.* FROM inwentaryzacje i
             JOIN konta k ON k.id = i.konto_id
-            LEFT JOIN wydatki wy ON wy.id = i.wydatek_id
-            LEFT JOIN wplywy wp ON wp.id = i.wplyw_id
             WHERE i.konto_id = %s AND k.household_id = %s
             ORDER BY i.data DESC, i.created_at DESC
         """, (konto_id, household_id))
@@ -2349,14 +2387,9 @@ def _analiza_celu(cur, c: dict) -> dict:
 
 def get_cele(household_id: int, aktywne: bool = True) -> list[dict]:
     with get_db() as cur:
-        cur.execute("""
+        cur.execute(f"""
             SELECT c.*, k.nazwa AS konto_nazwa,
-                   ROUND(CAST(COALESCE(k.saldo_poczatkowe, 0)
-                       + COALESCE((SELECT SUM(wp.kwota) FROM wplywy wp WHERE wp.konto_id = k.id), 0)
-                       - COALESCE((SELECT SUM(w2.suma) FROM wydatki w2 WHERE w2.konto_id = k.id), 0)
-                       + COALESCE((SELECT SUM(pn.kwota) FROM przelewy pn WHERE pn.konto_na_id = k.id), 0)
-                       - COALESCE((SELECT SUM(pz.kwota) FROM przelewy pz WHERE pz.konto_z_id = k.id), 0)
-                   AS numeric), 2) AS saldo_konta
+                   {_sql_saldo_konta('k')} AS saldo_konta
             FROM cele c LEFT JOIN konta k ON k.id = c.konto_id
             WHERE c.household_id = %s AND c.aktywny = %s
             ORDER BY c.created_at
@@ -2638,6 +2671,10 @@ def naliczaj_cykliczne(household_id: int) -> int:
                            VALUES (%s,%s,%s) ON CONFLICT (cykliczny_id, termin) DO NOTHING""",
                         (household_id, c["id"], t),
                     )
+    # Naliczenie leci też z odczytów (pulpit, nocny push), więc middleware
+    # zapisów go nie złapie — a zaległy termin sprzed spisu zmienia korektę.
+    if utworzone:
+        przelicz_korekty(household_id)
     return utworzone
 
 
@@ -3104,93 +3141,247 @@ KATEGORIA_KOREKTY = "Korekta salda"
 def create_inwentaryzacja(konto_id: int, household_id: int, data: str,
                            saldo_rzeczywiste: float, notatki: str | None,
                            tryb: str = "saldo", osoba: str | None = None) -> dict:
-    """Spis rzeczywistego stanu konta. `tryb` decyduje, CO ZROBIĆ Z RÓŻNICĄ.
+    """Spis rzeczywistego stanu konta na koniec dnia `data`.
 
-    Spis MUSI domknąć saldo, inaczej jest tylko notatką: wcześniej zapisywał
-    różnicę i zostawiał konto rozjechane, więc jedyne narzędzie do uzgodnienia
-    z bankiem niczego nie uzgadniało. Domknąć da się na dwa sposoby i wybór
-    zależy od tego, skąd różnica się wzięła:
+    Spis jest PUNKTEM ODNIESIENIA: saldo konta na ten dzień ma odtąd zawsze
+    równać się `saldo_rzeczywiste`. Różnicę między zapisami a rzeczywistością
+    domyka korekta, którą _przelicz_korekty liczy od nowa po każdej zmianie
+    na koncie — dopisany później zapomniany paragon sprzed spisu nie
+    przesuwa salda, tylko zmniejsza korektę (bank miał go już w swoim stanie).
 
-    `saldo` (domyślny) — przesuwamy `saldo_poczatkowe` konta. Dla statystyk
-    i bilansu okresu korekta jest niewidoczna, bo nie jest ani wydatkiem, ani
-    wpływem. Właściwe, gdy różnica to szum: zaokrąglenia, stara pomyłka,
-    czegoś nie da się przypisać.
-
-    `transakcja` — dopisujemy prawdziwy wydatek (różnica ujemna) albo wpływ
-    (dodatnia) w kategorii „Korekta salda". Właściwe, gdy różnica ma realną
-    przyczynę: zapomniany zakup, odsetki, opłata banku. Wtedy MA się pokazać
-    w statystykach, bo to naprawdę wydane albo otrzymane pieniądze.
-
-    W trybie `transakcja` NIE ruszamy salda początkowego — sama transakcja
-    domyka saldo. Zrobienie obu naraz policzyłoby różnicę dwa razy.
+    `tryb` mówi, gdzie korekta żyje:
+    `saldo` (domyślny) — cichy składnik salda w samym spisie. Niewidoczna
+    w statystykach i bilansie okresu. Dla szumu i rzeczy nie do przypisania.
+    `transakcja` — wydatek (korekta ujemna) albo wpływ (dodatnia) w kategorii
+    „Korekta salda". Wchodzi do statystyk. Przy zmianie znaku wydatek zamienia
+    się we wpływ i odwrotnie, przy zerze znika.
     """
     if tryb not in ("saldo", "transakcja"):
         raise ValueError("Nieznany tryb rozliczenia różnicy.")
     with get_db() as cur:
         cur.execute("SELECT id, nazwa FROM konta WHERE id=%s AND household_id=%s",
                     (konto_id, household_id))
-        konto = cur.fetchone()
-        if not konto:
+        if not cur.fetchone():
             raise ValueError("Konto nie istnieje")
+        # Blokada PRZED odczytem salda — równoległe przeliczenie nie może
+        # zmienić korekt między wyliczeniem różnicy a zapisem spisu.
+        _zablokuj_korekty(cur, household_id)
         saldo_obl = _saldo_konta_na_date(cur, konto_id, data)
         roznica = round(saldo_rzeczywiste - saldo_obl, 2)
         cur.execute(
-            "INSERT INTO inwentaryzacje (konto_id, data, saldo_rzeczywiste, saldo_obliczone, roznica, notatki) VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
-            (konto_id, data, saldo_rzeczywiste, saldo_obl, roznica, notatki or None),
+            "INSERT INTO inwentaryzacje (konto_id, data, saldo_rzeczywiste, saldo_obliczone, "
+            "roznica, notatki, tryb, osoba) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (konto_id, data, saldo_rzeczywiste, saldo_obl, roznica, notatki or None,
+             tryb, osoba or None),
         )
-        wynik = dict(cur.fetchone())
-        wynik["tryb"] = tryb
+        spis_id = cur.fetchone()["id"]
+        _przelicz_korekty(cur, household_id)
+        cur.execute("SELECT * FROM inwentaryzacje WHERE id=%s", (spis_id,))
+        return dict(cur.fetchone())
 
-        # Różnica bierze się z transakcji, których w apce nie ma — niewpisany
-        # przelew, zapomniany zakup, opłata banku. Domknięcie na dziś nie cofa
-        # historii: dawne salda pozostają takie, jakie wynikały z zapisów.
-        if not roznica:
-            return wynik
 
-        cur.execute("UPDATE inwentaryzacje SET tryb=%s WHERE id=%s", (tryb, wynik["id"]))
+def delete_inwentaryzacja(spis_id: int, konto_id: int, household_id: int) -> bool:
+    """Usuwa spis razem z jego korektą. Pozostałe spisy konta przeliczą się
+    od nowa, bo usunięty spis przestaje być punktem odniesienia."""
+    with get_db() as cur:
+        _zablokuj_korekty(cur, household_id)
+        cur.execute("""SELECT i.id, i.wydatek_id, i.wplyw_id FROM inwentaryzacje i
+                       JOIN konta k ON k.id = i.konto_id
+                       WHERE i.id=%s AND i.konto_id=%s AND k.household_id=%s""",
+                    (spis_id, konto_id, household_id))
+        s = cur.fetchone()
+        if not s:
+            return False
+        if s["wydatek_id"]:
+            cur.execute("DELETE FROM wydatki WHERE id=%s AND household_id=%s",
+                        (s["wydatek_id"], household_id))
+        if s["wplyw_id"]:
+            cur.execute("DELETE FROM wplywy WHERE id=%s AND household_id=%s",
+                        (s["wplyw_id"], household_id))
+        cur.execute("DELETE FROM inwentaryzacje WHERE id=%s", (spis_id,))
+        _przelicz_korekty(cur, household_id)
+        return True
 
-        opis = f"Korekta po spisie stanu konta {konto['nazwa']}"
-        if notatki:
-            opis += f" — {notatki}"
 
-        if tryb == "saldo":
-            cur.execute(
-                "UPDATE konta SET saldo_poczatkowe = saldo_poczatkowe + %s "
-                "WHERE id=%s AND household_id=%s",
-                (roznica, konto_id, household_id),
-            )
-            return wynik
+def przelicz_korekty(household_id: int | None) -> None:
+    """Publiczne wejście: przelicza korekty wszystkich spisów gospodarstwa.
+    Wołane po każdej zmianie danych (middleware w main.py) i przy odczycie kont."""
+    if not household_id:
+        return
+    with get_db() as cur:
+        _przelicz_korekty(cur, household_id)
 
-        if roznica < 0:
+
+def _zablokuj_korekty(cur, household_id: int) -> None:
+    # Blokada na czas transakcji: dwa równoległe przeliczenia utworzyłyby
+    # dwa wydatki korekty dla tego samego spisu.
+    cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", (73917, household_id))
+
+
+def _sklasyfikuj_stare_spisy(cur, household_id: int) -> None:
+    """Spisy sprzed przeliczania nie pamiętają, czym domknęły saldo (tryb NULL).
+    Jeśli na koncie jest wpis „Korekta salda" z tą samą datą i kwotą — to był
+    tryb `transakcja` i wiążemy ten wpis ze spisem. W przeciwnym razie tryb
+    `saldo`. Saldo początkowe ZOSTAJE: dawne ciche korekty są już w nim
+    zawarte, a przeliczenie i tak domknie stan na dzień spisu."""
+    cur.execute("""SELECT i.id, i.konto_id, i.data, i.roznica FROM inwentaryzacje i
+                   JOIN konta k ON k.id = i.konto_id
+                   WHERE k.household_id=%s AND i.tryb IS NULL
+                   ORDER BY i.data, i.created_at, i.id""", (household_id,))
+    for s in cur.fetchall():
+        wyd_id = wp_id = None
+        r = Decimal(s["roznica"])
+        if r < 0:
+            cur.execute("""SELECT id FROM wydatki WHERE konto_id=%s AND data=%s
+                           AND sklep=%s AND ROUND(suma::numeric, 2) = %s
+                           AND id NOT IN (SELECT wydatek_id FROM inwentaryzacje WHERE wydatek_id IS NOT NULL)
+                           ORDER BY id LIMIT 1""",
+                        (s["konto_id"], s["data"], KATEGORIA_KOREKTY, -r))
+            row = cur.fetchone()
+            wyd_id = row["id"] if row else None
+        elif r > 0:
+            cur.execute("""SELECT id FROM wplywy WHERE konto_id=%s AND data=%s
+                           AND kategoria=%s AND kwota = %s
+                           AND id NOT IN (SELECT wplyw_id FROM inwentaryzacje WHERE wplyw_id IS NOT NULL)
+                           ORDER BY id LIMIT 1""",
+                        (s["konto_id"], s["data"], KATEGORIA_KOREKTY, r))
+            row = cur.fetchone()
+            wp_id = row["id"] if row else None
+        tryb = "transakcja" if (wyd_id or wp_id) else "saldo"
+        cur.execute("UPDATE inwentaryzacje SET tryb=%s, wydatek_id=%s, wplyw_id=%s WHERE id=%s",
+                    (tryb, wyd_id, wp_id, s["id"]))
+
+
+def _przelicz_korekty(cur, household_id: int) -> None:
+    """Każdy spis to punkt odniesienia. Dla kolejnych spisów konta:
+
+        korekta = stan ze spisu − (saldo początkowe + wszystkie wpisy z datą
+                  ≤ dnia spisu, BEZ korekt spisów + korekty wcześniejszych spisów)
+
+    czyli różnica między stanem ze spisu a tym, co wynika z zapisów. Wpis
+    dodany, poprawiony albo usunięty z datą sprzed spisu zmienia więc
+    korektę najbliższego spisu po nim, a saldo w dniu spisu zostaje równe
+    stanowi z banku. Granica to sama data: wszystko z dnia spisu uznajemy
+    za ujęte w stanie z banku."""
+    _zablokuj_korekty(cur, household_id)
+    _sklasyfikuj_stare_spisy(cur, household_id)
+    cur.execute("""SELECT i.*, k.nazwa AS konto_nazwa, k.saldo_poczatkowe, k.osoba AS konto_osoba
+                   FROM inwentaryzacje i JOIN konta k ON k.id = i.konto_id
+                   WHERE k.household_id=%s
+                   ORDER BY i.konto_id, i.data, i.created_at, i.id""", (household_id,))
+    wg_konta: dict[int, list[dict]] = {}
+    for s in cur.fetchall():
+        wg_konta.setdefault(s["konto_id"], []).append(dict(s))
+
+    for konto_id, spisy in wg_konta.items():
+        wyd_ids = [s["wydatek_id"] for s in spisy if s["wydatek_id"]]
+        wp_ids = [s["wplyw_id"] for s in spisy if s["wplyw_id"]]
+        cur.execute("""
+            SELECT data, SUM(kw) AS s FROM (
+                SELECT data, -ROUND(suma::numeric, 2) AS kw FROM wydatki
+                 WHERE konto_id=%s AND NOT (id = ANY(%s::int[]))
+                UNION ALL
+                SELECT data, ROUND(kwota::numeric, 2) FROM wplywy
+                 WHERE konto_id=%s AND NOT (id = ANY(%s::int[]))
+                UNION ALL
+                SELECT data, -kwota FROM przelewy WHERE konto_z_id=%s
+                UNION ALL
+                SELECT data, kwota FROM przelewy WHERE konto_na_id=%s
+            ) t GROUP BY data ORDER BY data""",
+            (konto_id, wyd_ids, konto_id, wp_ids, konto_id, konto_id))
+        przeplywy = [(r["data"], Decimal(r["s"])) for r in cur.fetchall()]
+
+        poprzednie = Decimal("0")
+        for s in spisy:
+            przed = (Decimal(s["saldo_poczatkowe"])
+                     + sum((v for d, v in przeplywy if d <= s["data"]), Decimal("0"))
+                     + poprzednie)
+            korekta = (Decimal(s["saldo_rzeczywiste"]) - przed).quantize(Decimal("0.01"))
+            poprzednie += korekta
+            _zastosuj_korekte(cur, household_id, s, korekta)
+
+
+def _zastosuj_korekte(cur, household_id: int, s: dict, korekta: Decimal) -> None:
+    """Ustawia korektę spisu tam, gdzie żyje według trybu. Zmienia tylko to,
+    co się różni, żeby nie przepisywać wpisów przy każdym przeliczeniu."""
+    wyd_id, wp_id = s["wydatek_id"], s["wplyw_id"]
+
+    if s["tryb"] != "transakcja":
+        if Decimal(s["korekta"]) != korekta:
+            cur.execute("UPDATE inwentaryzacje SET korekta=%s WHERE id=%s", (korekta, s["id"]))
+        return
+
+    # Wpis korekty mógł zostać usunięty ręcznie — wtedy powstanie od nowa,
+    # bo bez niego saldo w dniu spisu przestałoby się zgadzać z bankiem.
+    wydatek = wplyw = None
+    if wyd_id:
+        cur.execute("SELECT id, ROUND(suma::numeric, 2) AS kw, data FROM wydatki WHERE id=%s", (wyd_id,))
+        wydatek = cur.fetchone()
+    if wp_id:
+        cur.execute("SELECT id, kwota AS kw, data FROM wplywy WHERE id=%s", (wp_id,))
+        wplyw = cur.fetchone()
+
+    opis = f"Korekta po spisie stanu konta {s['konto_nazwa']}"
+    if s.get("notatki"):
+        opis += f" — {s['notatki']}"
+    osoba = s.get("osoba") or s.get("konto_osoba")
+
+    if korekta < 0:
+        kwota = -korekta
+        if wplyw:
+            cur.execute("DELETE FROM wplywy WHERE id=%s", (wplyw["id"],))
+        if wydatek:
+            if Decimal(wydatek["kw"]) != kwota or wydatek["data"] != s["data"]:
+                cur.execute("UPDATE wydatki SET suma=%s, data=%s WHERE id=%s",
+                            (kwota, s["data"], wydatek["id"]))
+                cur.execute("UPDATE pozycje SET cena=%s, ilosc=1 WHERE wydatek_id=%s",
+                            (kwota, wydatek["id"]))
+            nowy_wyd = wydatek["id"]
+        else:
             # Wydatek z jedną pozycją, a nie sam nagłówek: rozbicie na pozycje
-            # jest w tej apce podstawą statystyk kategorii, więc wydatek bez
-            # pozycji byłby niewidoczny dokładnie tam, gdzie ma być widoczny.
-            kwota = abs(roznica)
-            cur.execute(
-                "INSERT INTO wydatki (data, sklep, suma, osoba, notatki, household_id, konto_id) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (data, KATEGORIA_KOREKTY, kwota, osoba, opis, household_id, konto_id),
-            )
-            wydatek_id = cur.fetchone()["id"]
+            # jest podstawą statystyk kategorii.
+            if osoba:
+                cur.execute(
+                    "INSERT INTO wydatki (data, sklep, suma, osoba, notatki, household_id, konto_id) "
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                    (s["data"], KATEGORIA_KOREKTY, kwota, osoba, opis, household_id, s["konto_id"]))
+            else:
+                cur.execute(
+                    "INSERT INTO wydatki (data, sklep, suma, notatki, household_id, konto_id) "
+                    "VALUES (%s,%s,%s,%s,%s,%s) RETURNING id",
+                    (s["data"], KATEGORIA_KOREKTY, kwota, opis, household_id, s["konto_id"]))
+            nowy_wyd = cur.fetchone()["id"]
             cur.execute(
                 "INSERT INTO pozycje (wydatek_id, nazwa, cena, ilosc, kategoria_glowna, kategoria) "
                 "VALUES (%s,%s,%s,%s,%s,%s)",
-                (wydatek_id, "Różnica ze spisu stanu konta", kwota, 1,
-                 KATEGORIA_KOREKTY, KATEGORIA_KOREKTY),
-            )
-            wynik["wydatek_id"] = wydatek_id
-            cur.execute("UPDATE inwentaryzacje SET wydatek_id=%s WHERE id=%s",
-                        (wydatek_id, wynik["id"]))
+                (nowy_wyd, "Różnica ze spisu stanu konta", kwota, 1,
+                 KATEGORIA_KOREKTY, KATEGORIA_KOREKTY))
+        nowy_wp = None
+    elif korekta > 0:
+        if wydatek:
+            cur.execute("DELETE FROM wydatki WHERE id=%s", (wydatek["id"],))
+        if wplyw:
+            if Decimal(wplyw["kw"]) != korekta or wplyw["data"] != s["data"]:
+                cur.execute("UPDATE wplywy SET kwota=%s, data=%s WHERE id=%s",
+                            (korekta, s["data"], wplyw["id"]))
+            nowy_wp = wplyw["id"]
         else:
             cur.execute(
                 "INSERT INTO wplywy (household_id, data, kwota, osoba, kategoria, opis, konto_id) "
                 "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (household_id, data, roznica, osoba, KATEGORIA_KOREKTY, opis, konto_id),
-            )
-            wynik["wplyw_id"] = cur.fetchone()["id"]
-            cur.execute("UPDATE inwentaryzacje SET wplyw_id=%s WHERE id=%s",
-                        (wynik["wplyw_id"], wynik["id"]))
-        return wynik
+                (household_id, s["data"], korekta, osoba, KATEGORIA_KOREKTY, opis, s["konto_id"]))
+            nowy_wp = cur.fetchone()["id"]
+        nowy_wyd = None
+    else:
+        if wydatek:
+            cur.execute("DELETE FROM wydatki WHERE id=%s", (wydatek["id"],))
+        if wplyw:
+            cur.execute("DELETE FROM wplywy WHERE id=%s", (wplyw["id"],))
+        nowy_wyd = nowy_wp = None
+
+    if (Decimal(s["korekta"]) != korekta or nowy_wyd != wyd_id or nowy_wp != wp_id):
+        cur.execute("UPDATE inwentaryzacje SET korekta=%s, wydatek_id=%s, wplyw_id=%s WHERE id=%s",
+                    (korekta, nowy_wyd, nowy_wp, s["id"]))
 
 
 # ── Listy zakupów (wiele nazwanych list per gospodarstwo, sync na żywo) ──

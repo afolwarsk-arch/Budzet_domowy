@@ -286,7 +286,7 @@
 <div class="modal-backdrop" id="m-inwent">
   <div class="modal-box">
     <h3 id="m-inwent-title">Inwentaryzacja</h3>
-    <p style="font-size:13px;color: var(--muted);margin:-8px 0 18px">Wpisz rzeczywiste saldo — system wyliczy różnicę.</p>
+    <p style="font-size:13px;color: var(--muted);margin:-8px 0 18px">Wpisz saldo z banku na koniec wybranego dnia. Od tej chwili saldo na ten dzień zawsze będzie mu równe — jeśli dopiszesz później coś sprzed spisu, zmieni się korekta, a nie saldo.</p>
     <div class="fg"><label>Data</label><input type="date" id="i-data" onchange="pobierzSaldoNaDate()"></div>
     <div class="fg"><label>Rzeczywiste saldo</label><input type="number" id="i-saldo" step="0.01" placeholder="0.00" oninput="odswiezRoznice()"></div>
     <!-- Różnica liczona na bieżąco, ZANIM zapadnie decyzja o jej losie: wybór
@@ -908,7 +908,8 @@ function renderHistoria() {
   if (!lista.length) { el.innerHTML = '<p class="empty-hint">Brak transakcji w tym okresie</p>'; return; }
   el.innerHTML = lista.map(t => {
     const plus = t.kwota > 0;
-    const typLabel = t.typ === 'wplyw' ? 'wpływ' : t.typ === 'przelew' ? 'przelew' : 'wydatek';
+    const typLabel = t.typ === 'wplyw' ? 'wpływ' : t.typ === 'przelew' ? 'przelew'
+      : t.typ === 'korekta' ? 'spis' : 'wydatek';
     return `<div class="tx-row">
       <div>
         <div class="tx-opis">${t.opis || '—'}</div>
@@ -989,10 +990,11 @@ function odswiezRoznice() {
   const el = document.getElementById('i-roznica');
   el.textContent = (roznica > 0 ? '+' : '') + fmt(roznica);
   el.style.color = roznica === 0 ? 'var(--good)' : (roznica < 0 ? 'var(--danger)' : 'var(--good)');
-  // Przy zerowej różnicy nie ma czego rozliczać — pytanie byłoby hałasem.
-  wrapT.style.display = roznica === 0 ? 'none' : '';
+  // Pytamy też przy zerze: korekta przelicza się później (dopisany wpis sprzed
+  // spisu), więc tryb decyduje, gdzie się pojawi, gdy przestanie być zerem.
+  wrapT.style.display = '';
   document.getElementById('i-tryb-tr-label').firstChild.textContent =
-    roznica < 0 ? 'Zapisz jako wydatek' : 'Zapisz jako wpływ';
+    roznica < 0 ? 'Zapisz jako wydatek' : roznica > 0 ? 'Zapisz jako wpływ' : 'Zapisz jako wydatek / wpływ';
 }
 
 async function saveInwent() {
@@ -1036,23 +1038,43 @@ async function showPanelInwent(kontoId) {
   const data = await authFetch(`/api/konta/${kontoId}/inwentaryzacje`).then(r => r.json());
   const el = document.getElementById('inv-content');
   if (!data.length) { el.innerHTML = '<p class="empty-hint">Brak inwentaryzacji</p>'; return; }
+  // Korekta jest PRZELICZANA: wpis dodany później z datą sprzed spisu zmienia
+  // ją, a nie saldo. Dlatego pokazujemy obie liczby — co wyszło w dniu spisu
+  // i ile korekta wynosi teraz — inaczej zmiana kwoty wyglądałaby na błąd.
   el.innerHTML = data.map(i => {
-    const diff = parseFloat(i.roznica);
-    const cls = diff === 0 ? 'ok' : 'bad';
-    const diffStr = (diff >= 0 ? '+' : '') + fmt(diff);
+    const wtedy = parseFloat(i.roznica);
+    const teraz = parseFloat(i.korekta);
+    const znak = v => (v > 0 ? '+' : '') + fmt(v);
+    const gdzie = i.tryb === 'transakcja'
+      ? (teraz < 0 ? 'jako wydatek' : teraz > 0 ? 'jako wpływ' : '')
+      : 'poza statystykami';
     return `<div class="inv-row">
       <div>
         <div style="font-weight:600">${fmtDate(i.data)}</div>
         ${i.notatki ? `<div style="font-size:12px;color: var(--muted);margin-top:2px">${i.notatki}</div>` : ''}
+        <button class="tx-del" style="margin-top:4px" onclick="usunSpis(${kontoId}, ${i.id})" title="Usuń spis razem z jego korektą"><span class="ikona mini"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 6.4l11.2 11.2M17.6 6.4L6.4 17.6"/></svg></span></button>
       </div>
       <div style="text-align:right;font-size:0.85rem">
         <div>Rzeczywiste: <strong>${fmt(i.saldo_rzeczywiste)}</strong></div>
-        <div style="color: var(--muted);font-size:12px">Wyliczone: ${fmt(i.saldo_obliczone)}</div>
-        <div class="inv-diff ${cls}">${diff === 0 ? 'Zgadzało się' : `Skorygowano: ${diffStr}`}</div>
-        ${i.korekta_usunieta ? `<div style="font-size:12px;color:var(--danger);margin-top:2px" title="Wpis „Korekta salda" z tego spisu został usunięty, więc saldo konta nie jest już domknięte o tę różnicę">Korekta usunięta — saldo nieskorygowane</div>` : ''}
+        <div style="color: var(--muted);font-size:12px">W dniu spisu wyszło z zapisów: ${fmt(i.saldo_obliczone)} (${znak(wtedy)})</div>
+        <div class="inv-diff ${teraz === 0 ? 'ok' : 'bad'}">${teraz === 0 ? 'Korekta teraz: 0' : `Korekta teraz: ${znak(teraz)}${gdzie ? ' ' + gdzie : ''}`}</div>
       </div>
     </div>`;
   }).join('');
+}
+
+async function usunSpis(kontoId, spisId) {
+  const ok = await potwierdz({
+    tytul: 'Usunąć spis?',
+    tresc: 'Zniknie razem ze swoją korektą, a saldo konta znów będzie liczone wyłącznie z zapisów (i z pozostałych spisów).',
+    tak: 'Usuń spis', groznie: true,
+  });
+  if (!ok) return;
+  const r = await authFetch(`/api/konta/${kontoId}/inwentaryzacje/${spisId}`, { method: 'DELETE' });
+  if (!r.ok) { toast('Nie udało się usunąć spisu.', 'blad'); return; }
+  toast('Spis usunięty.');
+  await loadKonta();
+  await showPanelInwent(kontoId);
 }
 
 function closePanelInwent() {

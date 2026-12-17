@@ -2,7 +2,7 @@ import json
 import os
 
 import firebase_admin
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from firebase_admin import auth as firebase_auth
 from firebase_admin import credentials
@@ -62,6 +62,7 @@ def user_from_token(token: str) -> dict | None:
 
 
 def get_current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> dict:
     if not creds:
@@ -71,6 +72,9 @@ def get_current_user(
         raise HTTPException(status_code=401, detail="Nieprawidłowy token")
     if user.get("status") == "zawieszony":
         raise HTTPException(status_code=403, detail="Konto zostało zawieszone przez administratora.")
+    # Middleware w main.py przelicza po zapisie korekty spisów kont — musi
+    # wiedzieć, którego gospodarstwa, bez ponownej weryfikacji tokenu.
+    request.state.household_id = user.get("household_id")
     return user
 
 
