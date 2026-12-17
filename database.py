@@ -1866,7 +1866,10 @@ def get_konta(household_id: int) -> list[dict]:
                 ROUND(CAST(
                     k.saldo_poczatkowe
                     + COALESCE((SELECT SUM(w.kwota) FROM wplywy w WHERE w.konto_id = k.id), 0)
-                    - COALESCE((SELECT SUM(wy.suma) FROM wydatki wy WHERE wy.konto_id = k.id), 0)
+                    -- wydatki.suma to REAL (float4): suma w float4 gubi grosze
+                    -- przy setkach wierszy, więc każdą kwotę zaokrąglamy do
+                    -- groszy w numeric PRZED sumowaniem — jak w historii konta.
+                    - COALESCE((SELECT SUM(ROUND(wy.suma::numeric, 2)) FROM wydatki wy WHERE wy.konto_id = k.id), 0)
                     - COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_z_id = k.id), 0)
                     + COALESCE((SELECT SUM(p.kwota) FROM przelewy p WHERE p.konto_na_id = k.id), 0)
                 AS numeric), 2) AS saldo_biezace
@@ -1927,7 +1930,8 @@ def _saldo_konta_na_date(cur, konto_id: int, data: str) -> float:
     sp = float(row["saldo_poczatkowe"])
     cur.execute("SELECT COALESCE(SUM(kwota), 0) AS s FROM wplywy WHERE konto_id=%s AND data <= %s", (konto_id, data))
     wp = float(cur.fetchone()["s"])
-    cur.execute("SELECT COALESCE(SUM(suma), 0) AS s FROM wydatki WHERE konto_id=%s AND data <= %s", (konto_id, data))
+    # ROUND(...::numeric): suma jest REAL (float4) — patrz get_konta.
+    cur.execute("SELECT COALESCE(SUM(ROUND(suma::numeric, 2)), 0) AS s FROM wydatki WHERE konto_id=%s AND data <= %s", (konto_id, data))
     wy = float(cur.fetchone()["s"])
     cur.execute("SELECT COALESCE(SUM(kwota), 0) AS s FROM przelewy WHERE konto_z_id=%s AND data <= %s", (konto_id, data))
     p_out = float(cur.fetchone()["s"])
@@ -2087,7 +2091,7 @@ def get_historia_konta(konto_id: int, household_id: int, month: str | None = Non
             saldo = float(row["saldo_poczatkowe"]) if row else 0.0
             for tabela, kolumna, znak in (("wplywy", "kwota", 1), ("wydatki", "suma", -1)):
                 cur.execute(
-                    f"SELECT COALESCE(SUM({kolumna}), 0) AS s FROM {tabela} "
+                    f"SELECT COALESCE(SUM(ROUND({kolumna}::numeric, 2)), 0) AS s FROM {tabela} "
                     "WHERE konto_id=%s AND data < %s", (konto_id, najstarsza))
                 saldo += znak * float(cur.fetchone()["s"])
             cur.execute("SELECT COALESCE(SUM(kwota), 0) AS s FROM przelewy "
